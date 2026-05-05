@@ -1,0 +1,323 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Wrench WASM 本地编码测试</title>
+  <style>
+    body { font-family: system-ui, sans-serif; max-width: 52rem; margin: 1rem auto; padding: 0 0.75rem; }
+    h1 { font-size: 1.25rem; }
+    label { display: block; margin-top: 0.75rem; font-weight: 600; }
+    textarea#sourceInput {
+      width: 100%; min-height: 10rem; font-family: ui-monospace, monospace;
+      font-size: 0.9rem; box-sizing: border-box; padding: 0.5rem;
+    }
+    .toolbar { margin: 0.75rem 0; display: flex; flex-wrap: wrap; gap: 0.5rem; align-items: center; }
+    button { padding: 0.4rem 0.75rem; cursor: pointer; }
+    button:disabled { opacity: 0.5; cursor: not-allowed; }
+    #logOutput {
+      background: #1e1e1e; color: #d4d4d4; padding: 0.75rem; border-radius: 6px;
+      min-height: 6rem; white-space: pre-wrap; word-break: break-word; font-size: 0.85rem;
+    }
+    .hint { color: #666; font-size: 0.85rem; margin-top: 0.5rem; }
+    #moduleStatus.ready { color: #2a7a2a; }
+    #moduleStatus.failed { color: #c0392b; }
+    #bytecodeFilename { width: 14rem; padding: 0.35rem; font-family: ui-monospace, monospace; }
+  </style>
+</head>
+<body>
+  <h1>Wrench WASM — 浏览器内编译 / 运行测试</h1>
+  <p class="hint">通过 HTTP 打开（同目录 <code>wrench.js</code> + <code>wrench.wasm</code>）。在仓库内运行 <code>wrench_server/serve_local.sh</code>，按终端提示用本机或<strong>局域网</strong>地址访问。字节码可<strong>下载到浏览器本机</strong>或<strong>POST 到服务器</strong>写入 <code>wrench_server/saved_bytecode/</code>。</p>
+
+  <label for="sourceInput">源码（Wrench 语言）</label>
+  <textarea id="sourceInput" spellcheck="false">var x = 1;
+var y = 2;</textarea>
+
+  <label for="bytecodeFilename">保存字节码用的文件名（仅字母数字 <code>.</code> <code>_</code> <code>-</code>）</label>
+  <input type="text" id="bytecodeFilename" value="compiled.wbc" spellcheck="false" />
+
+  <div class="toolbar">
+    <button type="button" id="btnCompileOnly">仅编译</button>
+    <button type="button" id="btnCompileRun">编译并运行</button>
+    <button type="button" id="btnDownloadBytecode" disabled>下载字节码到本机</button>
+    <button type="button" id="btnSaveToServer" disabled>写入服务器 saved_bytecode</button>
+    <button type="button" id="btnClearLog">清空日志</button>
+    <span id="moduleStatus" class="hint">正在加载 WASM…</span>
+  </div>
+
+  <label>输出</label>
+  <pre id="logOutput"></pre>
+
+  <script src="wrench.js"></script>
+  <script>
+(function () {
+  const logElement = document.getElementById('logOutput');
+  const sourceInput = document.getElementById('sourceInput');
+  const bytecodeFilenameInput = document.getElementById('bytecodeFilename');
+  const moduleStatus = document.getElementById('moduleStatus');
+  const btnDownloadBytecode = document.getElementById('btnDownloadBytecode');
+  const btnSaveToServer = document.getElementById('btnSaveToServer');
+
+  /** 最近一次成功编译得到的字节码副本（与 WASM 堆无关，可安全下载或 POST） */
+  let lastCompiledBytecode = null;
+
+  function setBytecodeActionsEnabled(enabled) {
+    btnDownloadBytecode.disabled = !enabled;
+    btnSaveToServer.disabled = !enabled;
+  }
+
+  function appendLog(message, cssClass) {
+    const prefix = cssClass === 'err' ? '[错误] ' : cssClass === 'ok' ? '[成功] ' : '';
+    logElement.textContent += prefix + message + '\n';
+  }
+
+  function clearLog() {
+    logElement.textContent = '';
+  }
+
+  /** @type {Promise<any>|null} */
+  let modulePromise = null;
+
+  function getWrenchModule() {
+    if (typeof createWrenchModule !== 'function') {
+      return Promise.reject(new Error('未找到 createWrenchModule：请确认 wrench.js 已加载且与当前页同目录'));
+    }
+    if (!modulePromise) {
+      modulePromise = createWrenchModule();
+    }
+    return modulePromise;
+  }
+
+  /**
+   * 从 WASM 线性内存拷贝一份字节码（须在 free 或 run 接管缓冲区之前调用）。
+   * @param {any} Module
+   * @param {number} bytecodePointer
+   * @param {number} bytecodeLength
+   * @returns {Uint8Array}
+   */
+  function copyBytecodeFromWasm(Module, bytecodePointer, bytecodeLength) {
+    const heapView = Module.HEAPU8.subarray(bytecodePointer, bytecodePointer + bytecodeLength);
+    return new Uint8Array(heapView);
+  }
+
+  /**
+   * 与字节码基名配对：去掉最后一个扩展名后加 `.w`，与仓库里 Wrench 源文件习惯一致，便于和 .wbc 对比。
+   * @param {string} bytecodeBaseName 已去掉路径的基名，例如 compiled.wbc
+   * @returns {string}
+   */
+  function companionWrenchSourceFilename(bytecodeBaseName) {
+    const lastDotIndex = bytecodeBaseName.lastIndexOf('.');
+    const stem =
+      lastDotIndex > 0 ? bytecodeBaseName.slice(0, lastDotIndex) : bytecodeBaseName;
+    return stem + '.w';
+  }
+
+  /**
+   * @param {any} Module
+   * @param {string} sourceText
+   * @returns {{ errorCode: number } | { bytecodePointer: number, bytecodeLength: number }}
+   */
+  function compileSource(Module, sourceText) {
+    const utf8Bytes = new TextEncoder().encode(sourceText);
+    const sourceByteLength = utf8Bytes.length;
+    const nullTerminatedSize = sourceByteLength + 1;
+    const sourcePointer = Module._malloc(nullTerminatedSize);
+    Module.HEAPU8.set(utf8Bytes, sourcePointer);
+    Module.HEAPU8[sourcePointer + sourceByteLength] = 0;
+
+    const bytecodePointerSlot = Module._malloc(4);
+    const bytecodeLengthSlot = Module._malloc(4);
+
+    const compileErrorCode = Module.ccall(
+      'wrench_wasm_compile',
+      'number',
+      ['number', 'number', 'number', 'number'],
+      [sourcePointer, sourceByteLength, bytecodePointerSlot, bytecodeLengthSlot]
+    );
+    Module._free(sourcePointer);
+
+    if (compileErrorCode !== 0) {
+      Module._free(bytecodePointerSlot);
+      Module._free(bytecodeLengthSlot);
+      return { errorCode: compileErrorCode };
+    }
+
+    const bytecodePointer = Module.getValue(bytecodePointerSlot, 'i32');
+    const bytecodeLength = Module.getValue(bytecodeLengthSlot, 'i32');
+    Module._free(bytecodePointerSlot);
+    Module._free(bytecodeLengthSlot);
+
+    return { bytecodePointer: bytecodePointer, bytecodeLength: bytecodeLength };
+  }
+
+  function rememberBytecode(Module, bytecodePointer, bytecodeLength) {
+    lastCompiledBytecode = copyBytecodeFromWasm(Module, bytecodePointer, bytecodeLength);
+    setBytecodeActionsEnabled(true);
+    appendLog('已缓存字节码副本，共 ' + lastCompiledBytecode.length + ' 字节（可下载或写入服务器）。', 'ok');
+  }
+
+  getWrenchModule()
+    .then(function () {
+      moduleStatus.textContent = 'WASM 已就绪';
+      moduleStatus.className = 'hint ready';
+    })
+    .catch(function (loadError) {
+      moduleStatus.textContent = '加载失败';
+      moduleStatus.className = 'hint failed';
+      appendLog(String(loadError), 'err');
+    });
+
+  document.getElementById('btnClearLog').addEventListener('click', clearLog);
+
+  document.getElementById('btnCompileOnly').addEventListener('click', function () {
+    clearLog();
+    setBytecodeActionsEnabled(false);
+    lastCompiledBytecode = null;
+    getWrenchModule()
+      .then(function (Module) {
+        const sourceText = sourceInput.value;
+        appendLog('—— 仅编译 ——');
+        const compileResult = compileSource(Module, sourceText);
+        if ('errorCode' in compileResult) {
+          appendLog('编译失败，WRError 码: ' + compileResult.errorCode, 'err');
+          return;
+        }
+        appendLog('编译成功。字节码长度（字节）: ' + compileResult.bytecodeLength, 'ok');
+        rememberBytecode(Module, compileResult.bytecodePointer, compileResult.bytecodeLength);
+        Module.ccall('wrench_wasm_free', null, ['number'], [compileResult.bytecodePointer]);
+        appendLog('已 wr_free WASM 内字节码缓冲区。', 'ok');
+      })
+      .catch(function (err) {
+        appendLog(String(err), 'err');
+      });
+  });
+
+  document.getElementById('btnCompileRun').addEventListener('click', function () {
+    clearLog();
+    setBytecodeActionsEnabled(false);
+    lastCompiledBytecode = null;
+    getWrenchModule()
+      .then(function (Module) {
+        const defaultStackSize = 65536;
+        const wrenchState = Module.ccall(
+          'wrench_wasm_new_state',
+          'number',
+          ['number'],
+          [defaultStackSize]
+        );
+        Module.ccall('wrench_wasm_load_all_libs', null, ['number'], [wrenchState]);
+
+        const sourceText = sourceInput.value;
+        appendLog('—— 编译并运行 ——');
+        const compileResult = compileSource(Module, sourceText);
+        if ('errorCode' in compileResult) {
+          appendLog('编译失败，WRError 码: ' + compileResult.errorCode, 'err');
+          Module.ccall('wrench_wasm_destroy_state', null, ['number'], [wrenchState]);
+          return;
+        }
+
+        appendLog('编译成功，字节码长度: ' + compileResult.bytecodeLength, 'ok');
+        rememberBytecode(
+          Module,
+          compileResult.bytecodePointer,
+          compileResult.bytecodeLength
+        );
+
+        Module.ccall(
+          'wrench_wasm_run',
+          'number',
+          ['number', 'number', 'number', 'number', 'number'],
+          [
+            wrenchState,
+            compileResult.bytecodePointer,
+            compileResult.bytecodeLength,
+            1,
+            1
+          ]
+        );
+
+        const lastError = Module.ccall(
+          'wrench_wasm_get_last_error',
+          'number',
+          ['number'],
+          [wrenchState]
+        );
+        appendLog('运行后 wr_getLastError: ' + lastError + '（0 通常表示无错误）', lastError === 0 ? 'ok' : 'err');
+
+        Module.ccall('wrench_wasm_destroy_state', null, ['number'], [wrenchState]);
+      })
+      .catch(function (err) {
+        appendLog(String(err), 'err');
+      });
+  });
+
+  btnDownloadBytecode.addEventListener('click', function () {
+    if (!lastCompiledBytecode || lastCompiledBytecode.length === 0) {
+      appendLog('没有可下载的字节码，请先编译。', 'err');
+      return;
+    }
+    const rawName = bytecodeFilenameInput.value.trim() || 'compiled.wbc';
+    const blob = new Blob([lastCompiledBytecode], { type: 'application/octet-stream' });
+    const objectUrl = URL.createObjectURL(blob);
+    const anchor = document.createElement('a');
+    anchor.href = objectUrl;
+    anchor.download = rawName.split(/[/\\]/).pop();
+    anchor.click();
+    URL.revokeObjectURL(objectUrl);
+    appendLog('已触发浏览器下载: ' + anchor.download, 'ok');
+  });
+
+  btnSaveToServer.addEventListener('click', function () {
+    if (!lastCompiledBytecode || lastCompiledBytecode.length === 0) {
+      appendLog('没有可保存的字节码，请先编译。', 'err');
+      return;
+    }
+    const rawName = bytecodeFilenameInput.value.trim() || 'compiled.wbc';
+    const safeBase = rawName.split(/[/\\]/).pop();
+    const bytecodeQuery = 'name=' + encodeURIComponent(safeBase);
+    const sourceBaseName = companionWrenchSourceFilename(safeBase);
+    const sourceUtf8Bytes = new TextEncoder().encode(sourceInput.value);
+
+    fetch('/api/save_bytecode?' + bytecodeQuery, {
+      method: 'POST',
+      body: lastCompiledBytecode,
+      headers: { 'Content-Type': 'application/octet-stream' }
+    })
+      .then(function (response) {
+        return response.text().then(function (text) {
+          if (!response.ok) {
+            throw new Error(response.status + ' ' + text);
+          }
+          return text;
+        });
+      })
+      .then(function (text) {
+        appendLog('服务器: ' + text.trim(), 'ok');
+        return fetch(
+          '/api/save_source?name=' + encodeURIComponent(sourceBaseName),
+          {
+            method: 'POST',
+            body: sourceUtf8Bytes,
+            headers: { 'Content-Type': 'text/plain; charset=utf-8' }
+          }
+        );
+      })
+      .then(function (response) {
+        return response.text().then(function (text) {
+          if (!response.ok) {
+            throw new Error(response.status + ' ' + text);
+          }
+          return text;
+        });
+      })
+      .then(function (text) {
+        appendLog('服务器: ' + text.trim(), 'ok');
+      })
+      .catch(function (err) {
+        appendLog('写入服务器失败: ' + err, 'err');
+      });
+  });
+})();
+  </script>
+</body>
+</html>

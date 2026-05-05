@@ -1,0 +1,204 @@
+# WebAssembly（Emscripten）离散编译：与 GNUmakefile 的 OBJS / 源路径一致。
+# 6.1 约定：头文件搜索与桌面 g++ 相同 —— -iquote discrete_src -I.
+# 首版不定义 WRENCH_LINUX_FILE_IO（纯内存编译/运行；需要 io::* 时再打开并配置 MEMFS 等）。
+
+EMXX ?= em++
+
+OPT ?= -O2
+PERF ?=
+
+# DEBUG ?= -DWRENCH_INCLUDE_DEBUG_CODE
+
+C_VER ?= -std=c++98
+
+OBJDIR = build_wasm
+
+# 故意不包含 -DWRENCH_LINUX_FILE_IO（与根目录 GNUmakefile 的默认 FLAGS 区分）
+WASM_CPPFLAGS := -iquote discrete_src -I. $(COMPACT) $(C_VER) -MD $(DEBUG)
+# 链接阶段不要带 -MD（仅编译需要依赖文件）
+WASM_LINK_FLAGS := $(OPT) $(PERF) -iquote discrete_src -I. $(COMPACT) $(C_VER) $(DEBUG)
+WASM_FLAGS := $(OPT) $(PERF) $(WASM_CPPFLAGS)
+
+WASM_BINDINGS_SRC := discrete_src/wasm/wrench_wasm_bindings.cpp
+WASM_BINDINGS_O := $(OBJDIR)/wrench_wasm_bindings.o
+# 默认双文件：wrench.js + wrench.wasm，一并部署到站点同目录
+WASM_JS := $(OBJDIR)/wrench.js
+
+# 从 JS 调用导出符号与常用 runtime（详见 docs_ems/README.md）
+EM_LINK_FLAGS := -sALLOW_MEMORY_GROWTH=1 \
+	-sMODULARIZE=1 \
+	-sEXPORT_NAME=createWrenchModule \
+	-sEXPORTED_RUNTIME_METHODS=['ccall','cwrap','UTF8ToString','stringToUTF8','lengthBytesUTF8','getValue','setValue','HEAPU8','HEAP32'] \
+	-sEXPORTED_FUNCTIONS=['_malloc','_free','_wrench_wasm_new_state','_wrench_wasm_destroy_state','_wrench_wasm_load_all_libs','_wrench_wasm_compile','_wrench_wasm_run','_wrench_wasm_destroy_context','_wrench_wasm_free','_wrench_wasm_get_last_error']
+
+.PHONY: all objs check-emcc clean-wasm
+all: $(WASM_JS)
+
+-include $(OBJDIR)/*.d
+
+# 与 GNUmakefile 相同：逐文件编译，便于与桌面 objs_linux 对照
+CC = $(EMXX) -MD -Wall -Werror $(WASM_FLAGS) -c -o
+
+OBJS = \
+	$(OBJDIR)/cc.o \
+	$(OBJDIR)/expression.o \
+	$(OBJDIR)/link.o \
+	$(OBJDIR)/optimizer.o \
+	$(OBJDIR)/token.o \
+	$(OBJDIR)/operations.o \
+	$(OBJDIR)/operations_compact.o \
+	$(OBJDIR)/operations_non_compact.o \
+	$(OBJDIR)/index.o \
+	$(OBJDIR)/gc.o \
+	$(OBJDIR)/gc_object.o \
+	$(OBJDIR)/vm.o \
+	$(OBJDIR)/utils.o \
+	$(OBJDIR)/serializer.o \
+	$(OBJDIR)/debug.o \
+	$(OBJDIR)/disassemble.o \
+	$(OBJDIR)/server_debug.o \
+	$(OBJDIR)/packet.o \
+	$(OBJDIR)/client_debug.o \
+	$(OBJDIR)/server_interface_private.o \
+	$(OBJDIR)/client_interface_private.o \
+	$(OBJDIR)/scheduler.o \
+	$(OBJDIR)/std.o \
+	$(OBJDIR)/std_tcp.o \
+	$(OBJDIR)/tcp_debug_comm.o \
+	$(OBJDIR)/serial_debug_comm.o \
+	$(OBJDIR)/std_io.o \
+	$(OBJDIR)/std_string.o \
+	$(OBJDIR)/std_math.o \
+	$(OBJDIR)/std_msg.o \
+	$(OBJDIR)/std_sys.o \
+	$(OBJDIR)/std_serialize.o \
+	$(OBJDIR)/std_container.o \
+	$(OBJDIR)/debug_lib.o \
+	$(OBJDIR)/linux_comm.o \
+	$(OBJDIR)/fastled_lib.o \
+
+objs: $(OBJDIR) $(OBJS)
+
+$(WASM_JS): $(OBJS) $(WASM_BINDINGS_O)
+	$(EMXX) $(WASM_LINK_FLAGS) $(OBJS) $(WASM_BINDINGS_O) -o $(WASM_JS) $(EM_LINK_FLAGS)
+
+$(WASM_BINDINGS_O): $(WASM_BINDINGS_SRC) | $(OBJDIR)
+	$(CC) $@ $<
+
+$(OBJDIR):
+	@mkdir -p $(OBJDIR)
+
+check-emcc:
+	@command -v $(EMXX) >/dev/null 2>&1 || (echo "错误: 未找到 $(EMXX)。请安装官方 emsdk 并执行 emsdk_env 将 emcc/em++ 加入 PATH。" >&2; exit 1)
+	@$(EMXX) --version
+
+clean-wasm:
+	-@rm -rf $(OBJDIR)
+
+$(OBJDIR)/cc.o: discrete_src/cc/cc.cpp
+	$(CC) $@ $<
+
+$(OBJDIR)/optimizer.o: discrete_src/cc/optimizer.cpp
+	$(CC) $@ $<
+
+$(OBJDIR)/token.o: discrete_src/cc/token.cpp
+	$(CC) $@ $<
+
+$(OBJDIR)/expression.o: discrete_src/cc/expression.cpp
+	$(CC) $@ $<
+
+$(OBJDIR)/link.o: discrete_src/cc/link.cpp
+	$(CC) $@ $<
+
+$(OBJDIR)/operations.o: discrete_src/vm/operations.cpp
+	$(CC) $@ $<
+
+$(OBJDIR)/operations_compact.o: discrete_src/vm/operations_compact.cpp
+	$(CC) $@ $<
+
+$(OBJDIR)/operations_non_compact.o: discrete_src/vm/operations_non_compact.cpp
+	$(CC) $@ $<
+
+$(OBJDIR)/index.o: discrete_src/vm/index.cpp
+	$(CC) $@ $<
+
+$(OBJDIR)/gc.o: discrete_src/vm/gc.cpp
+	$(CC) $@ $<
+
+$(OBJDIR)/gc_object.o: discrete_src/vm/gc_object.cpp
+	$(CC) $@ $<
+
+$(OBJDIR)/vm.o: discrete_src/vm/vm.cpp
+	$(CC) $@ $<
+
+$(OBJDIR)/utils.o: discrete_src/utils/utils.cpp
+	$(CC) $@ $<
+
+$(OBJDIR)/serializer.o: discrete_src/utils/serializer.cpp
+	$(CC) $@ $<
+
+$(OBJDIR)/std_serialize.o: discrete_src/lib/std_serialize.cpp
+	$(CC) $@ $<
+
+$(OBJDIR)/std_container.o: discrete_src/lib/std_container.cpp
+	$(CC) $@ $<
+
+$(OBJDIR)/debug_lib.o: discrete_src/lib/debug_lib.cpp
+	$(CC) $@ $<
+
+$(OBJDIR)/disassemble.o: discrete_src/debug/disassemble.cpp
+	$(CC) $@ $<
+
+$(OBJDIR)/debug.o: discrete_src/debug/debug.cpp
+	$(CC) $@ $<
+
+$(OBJDIR)/server_debug.o: discrete_src/debug/server_debug.cpp
+	$(CC) $@ $<
+
+$(OBJDIR)/packet.o: discrete_src/debug/packet.cpp
+	$(CC) $@ $<
+
+$(OBJDIR)/server_interface_private.o: discrete_src/debug/server_interface_private.cpp
+	$(CC) $@ $<
+
+$(OBJDIR)/client_interface_private.o: discrete_src/debug/client_interface_private.cpp
+	$(CC) $@ $<
+
+$(OBJDIR)/client_debug.o: discrete_src/debug/client_debug.cpp
+	$(CC) $@ $<
+
+$(OBJDIR)/scheduler.o: discrete_src/vm/scheduler.cpp
+	$(CC) $@ $<
+
+$(OBJDIR)/std.o: discrete_src/lib/std.cpp
+	$(CC) $@ $<
+
+$(OBJDIR)/std_tcp.o: discrete_src/lib/std_tcp.cpp
+	$(CC) $@ $<
+
+$(OBJDIR)/tcp_debug_comm.o: discrete_src/debug/tcp_debug_comm.cpp
+	$(CC) $@ $<
+
+$(OBJDIR)/serial_debug_comm.o: discrete_src/debug/serial_debug_comm.cpp
+	$(CC) $@ $<
+
+$(OBJDIR)/std_io.o: discrete_src/lib/std_io.cpp
+	$(CC) $@ $<
+
+$(OBJDIR)/std_string.o: discrete_src/lib/std_string.cpp
+	$(CC) $@ $<
+
+$(OBJDIR)/std_math.o: discrete_src/lib/std_math.cpp
+	$(CC) $@ $<
+
+$(OBJDIR)/std_msg.o: discrete_src/lib/std_msg.cpp
+	$(CC) $@ $<
+
+$(OBJDIR)/std_sys.o: discrete_src/lib/std_sys.cpp
+	$(CC) $@ $<
+
+$(OBJDIR)/linux_comm.o: discrete_src/utils/linux_comm.cpp
+	$(CC) $@ $<
+
+$(OBJDIR)/fastled_lib.o: discrete_src/lib/fastled_lib.cpp
+	$(CC) $@ $<
